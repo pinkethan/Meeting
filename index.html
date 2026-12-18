@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>会议即时翻译</title>
+<style>
+  body { margin:0; font-family:-apple-system,"PingFang SC",sans-serif; background:#111; color:#eee; }
+  header { position:sticky; top:0; background:#1c1c1e; padding:10px; z-index:2; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button { font-size:16px; padding:10px 14px; border:0; border-radius:10px; background:#0a84ff; color:#fff; }
+  button.stop { background:#ff453a; }
+  button.gray { background:#3a3a3c; }
+  #status { font-size:13px; color:#999; margin-top:6px; }
+  #log { padding:10px 12px 120px; }
+  .seg { margin-bottom:16px; }
+  .spk { font-size:12px; color:#8e8e93; }
+  .en { font-size:15px; color:#6cb2ff; }
+  .zh { font-size:19px; font-weight:600; color:#fff; margin-top:2px; }
+  #summary { white-space:pre-wrap; background:#1c1c1e; margin:10px; padding:12px; border-radius:12px; display:none; line-height:1.6; }
+  dialog { background:#1c1c1e; color:#eee; border:0; border-radius:14px; width:88%; }
+  input { width:100%; box-sizing:border-box; font-size:15px; padding:8px; margin:4px 0 12px; border-radius:8px; border:0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <button id="go">开始</button>
+    <button id="cfg" class="gray">设置</button>
+    <button id="copy" class="gray">复制</button>
+    <button id="dl" class="gray">下载</button>
+  </div>
+  <div id="status">待机</div>
+</header>
+<div id="log"></div>
+<div id="summary"></div>
+
+<dialog id="dlg">
+  <label>Google AI Studio API key</label>
+  <input id="key" type="password" autocomplete="off">
+  <label>模型名称</label>
+  <input id="model" value="gemini-2.5-flash">
+  <label>专有名词（逗号分隔，可留空）</label>
+  <input id="terms" placeholder="Fortinet, FortiAP, AFC, QSDK">
+  <button id="save">保存</button>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+let ctx, stream, proc, wakeLock;
+let running = false;
+let segments = [];
+let chunks = [], samples = 0;
+let queue = [], busy = false;
+let lastSpeaker = 0;
+
+const load = () => {
+  $('key').value = localStorage.gkey || '';
+  $('model').value = localStorage.gmodel || 'gemini-2.5-flash';
+  $('terms').value = localStorage.terms || '';
+};
+load();
+$('cfg').onclick = () => $('dlg').showModal();
+$('save').onclick = () => {
+  localStorage.gkey = $('key').value.trim();
+  localStorage.gmodel = $('model').value.trim();
+  localStorage.terms = $('terms').value.trim();
+  $('dlg').close();
+};
+
+async function gemini(parts, system, json) {
+  const model = localStorage.gmodel || 'gemini-2.5-flash';
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
+  const body = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts }],
+    generationConfig: { temperature: 0.2 }
+  };
+  if (json) {
+    body.generationConfig.responseMimeType = 'application/json';
+    body.generationConfig.responseSchema = {
+      type: 'OBJECT',
+      properties: {
+        segments: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              speaker: { type: 'INTEGER' },
+              en: { type: 'STRING' },
+              zh: { type: 'STRING' }
+            },
+            required: ['speaker', 'en', 'zh']
+          }
+        }
+      },
+      required: ['segments']
+    };
+  }
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': localStorage.gkey },
+    body: JSON.stringify(body)
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || r.status);
+  return j.candidates[0].content.parts.map(p => p.text || '').join('');
+}
+
+function wavBase64(float32, rate) {
+  const pcm = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  let bin = '';
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function resample(buf, from, to) {
+  if (from === to) return buf;
+  const ratio = from / to;
+  const n = Math.floor(buf.length / ratio);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = buf[Math.floor(i * ratio)];
+  return out;
+}
+
+function addSeg(s) {
+  const div = document.createElement('div');
+  div.className = 'seg';
+  div.innerHTML = '<div class="spk"></div><div class="en"></div><div class="zh"></div>';
+  const t = new Date().toLocaleTimeString();
+  div.children[0].textContent = t + '  说话人' + s.speaker;
+  div.children[1].textContent = s.en;
+  div.children[2].textContent = s.zh;
+  $('log').appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+  segments.push({ t, speaker: '说话人' + s.speaker, en: s.en, zh: s.zh });
+}
+
+async function worker() {
+  if (busy) return;
+  busy = true;
+  while (queue.length) {
+    const audio = queue.shift();
+    const terms = localStorage.terms ? '这些专有名词请正确拼写并保留英文：' + localStorage.terms + '。' : '';
+    const recent = segments.slice(-4).map(s => s.speaker + ': ' + s.en).join('\n');
+    const system = '你是会议即时口译。听这段英文音频，切成一句一句输出。每句给英文原文、自然的简体中文翻译、说话人编号。' +
+      '说话人用整数 1、2、3 编号，按声音特征区分。下面是前几句的编号，请延续同一个人的编号，不要重新编。' +
+      '没有人说话或只有噪音就返回空数组。不要编造你没听到的内容。' + terms +
+      (recent ? '\n前几句：\n' + recent : '');
+    try {
+      const out = await gemini(
+        [{ inlineData: { mimeType: 'audio/wav', data: audio } }, { text: '请处理这段音频。' }],
+        system, true);
+      const data = JSON.parse(out);
+      for (const s of data.segments || []) if (s.en && s.en.trim()) addSeg(s);
+    } catch (e) {
+      $('status').textContent = '错误：' + e.message;
+      console.error(e);
+    }
+    if (running) $('status').textContent = '录音中，待处理 ' + queue.length + ' 段';
+  }
+  busy = false;
+  if (!running) $('status').textContent = '处理完成';
+}
+
+async function start() {
+  if (!localStorage.gkey) { $('dlg').showModal(); return; }
+  segments = []; queue = []; chunks = []; samples = 0;
+  $('log').innerHTML = '';
+  $('summary').style.display = 'none';
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+  });
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const rate = ctx.sampleRate;
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => {
+    chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    samples += 4096;
+    if (samples >= rate * 8) flush(rate);
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  running = true;
+  $('go').textContent = '结束并整理'; $('go').className = 'stop';
+  $('status').textContent = '录音中';
+}
+
+function flush(rate) {
+  const all = new Float32Array(samples);
+  let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  chunks = []; samples = 0;
+  let sum = 0; for (let i = 0; i < all.length; i += 50) sum += all[i] * all[i];
+  if (sum / (all.length / 50) < 1e-6) return;
+  queue.push(wavBase64(resample(all, rate, 16000), 16000));
+  worker();
+}
+
+async function stop() {
+  running = false;
+  if (proc) proc.disconnect();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const rate = ctx ? ctx.sampleRate : 48000;
+  if (samples > rate) flush(rate);
+  if (ctx) ctx.close();
+  if (wakeLock) wakeLock.release();
+  $('go').disabled = true;
+  $('status').textContent = '处理剩下的段落…';
+  while (busy || queue.length) await new Promise(r => setTimeout(r, 500));
+  if (!segments.length) { $('status').textContent = '没有记录'; reset(); return; }
+  $('status').textContent = '整理重点中…';
+  const log = segments.map(s => '[' + s.t + '] ' + s.speaker + ': ' + s.en + '\n  ' + s.zh).join('\n');
+  try {
+    const s = await gemini([{ text: log }],
+      '你是会议纪录助理。根据双语会议记录，用简体中文输出：一、会议摘要；二、重点讨论；三、决议事项；四、待办事项（负责人、期限，没提到就写待确认）；五、未解决问题。说话人编号是声音猜的，可能不准，不要编造姓名。不要编造记录里没有的内容。',
+      false);
+    $('summary').textContent = s;
+    $('summary').style.display = 'block';
+    segments.summary = s;
+    $('status').textContent = '完成';
+  } catch (e) { $('status').textContent = '整理失败：' + e.message; }
+  reset();
+}
+function reset() { $('go').disabled = false; $('go').textContent = '开始'; $('go').className = ''; }
+
+function fullText() {
+  let txt = segments.map(s => '[' + s.t + '] ' + s.speaker + '\n' + s.en + '\n' + s.zh + '\n').join('\n');
+  if (segments.summary) txt += '\n====== 会议重点整理 ======\n' + segments.summary;
+  return txt;
+}
+$('go').onclick = () => running ? stop() : start();
+$('copy').onclick = async () => { await navigator.clipboard.writeText(fullText()); $('status').textContent = '已复制'; };
+$('dl').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([fullText()], { type: 'text/plain;charset=utf-8' }));
+  a.download = 'meeting_' + Date.now() + '.txt';
+  a.click();
+};
+</script>
+</body>
+</html>
