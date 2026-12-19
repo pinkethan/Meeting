@@ -11,7 +11,9 @@
   button { font-size:16px; padding:10px 14px; border:0; border-radius:10px; background:#0a84ff; color:#fff; }
   button.stop { background:#ff453a; }
   button.gray { background:#3a3a3c; }
-  #status { font-size:13px; color:#999; margin-top:6px; }
+  #status { font-size:13px; color:#999; margin-top:6px; word-break:break-all; }
+  #meter { height:10px; background:#333; border-radius:5px; margin-top:8px; overflow:hidden; }
+  #level { height:100%; width:0; background:#30d158; }
   #log { padding:10px 12px 120px; }
   .seg { margin-bottom:16px; }
   .spk { font-size:12px; color:#8e8e93; }
@@ -30,6 +32,7 @@
     <button id="copy" class="gray">复制</button>
     <button id="dl" class="gray">下载</button>
   </div>
+  <div id="meter"><div id="level"></div></div>
   <div id="status">待机</div>
 </header>
 <div id="log"></div>
@@ -47,12 +50,15 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let ctx, stream, proc, wakeLock;
+let ctx, stream, proc, gain, wakeLock;
 let running = false;
 let segments = [];
 let chunks = [], samples = 0;
 let queue = [], busy = false;
-let lastSpeaker = 0;
+let sent = 0;
+let peak = 0;
+const SEG_SECONDS = 8;
+const SILENCE = 0.0001;
 
 const load = () => {
   $('key').value = localStorage.gkey || '';
@@ -172,34 +178,60 @@ async function worker() {
       $('status').textContent = '错误：' + e.message;
       console.error(e);
     }
-    if (running) $('status').textContent = '录音中，待处理 ' + queue.length + ' 段';
   }
   busy = false;
-  if (!running) $('status').textContent = '处理完成';
+}
+
+function info(extra) {
+  if (!ctx) return;
+  $('status').textContent = '录音中 | 引擎 ' + ctx.state + ' | ' + ctx.sampleRate + 'Hz | 已发送 ' + sent + ' 段 | 待处理 ' + queue.length + (extra ? ' | ' + extra : '');
 }
 
 async function start() {
   if (!localStorage.gkey) { $('dlg').showModal(); return; }
-  segments = []; queue = []; chunks = []; samples = 0;
+  segments = []; queue = []; chunks = []; samples = 0; sent = 0; peak = 0;
   $('log').innerHTML = '';
   $('summary').style.display = 'none';
-  stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
-  });
+
+  // 必须在按钮点击的同一个动作里建立并恢复音频引擎，iPhone 才会放行
   ctx = new (window.AudioContext || window.webkitAudioContext)();
+  try { await ctx.resume(); } catch (e) {}
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+    });
+  } catch (e) {
+    $('status').textContent = '麦克风失败：' + e.message;
+    return;
+  }
+  try { await ctx.resume(); } catch (e) {}
+
   const rate = ctx.sampleRate;
   const src = ctx.createMediaStreamSource(stream);
+  gain = ctx.createGain();
+  gain.gain.value = 3;
   proc = ctx.createScriptProcessor(4096, 1, 1);
   proc.onaudioprocess = e => {
-    chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-    samples += 4096;
-    if (samples >= rate * 8) flush(rate);
+    const f = new Float32Array(e.inputBuffer.getChannelData(0));
+    let p = 0;
+    for (let i = 0; i < f.length; i++) { const a = Math.abs(f[i]); if (a > p) p = a; }
+    peak = Math.max(peak, p);
+    $('level').style.width = Math.min(100, p * 300) + '%';
+    chunks.push(f);
+    samples += f.length;
+    if (samples >= rate * SEG_SECONDS) flush(rate);
   };
-  src.connect(proc); proc.connect(ctx.destination);
+  src.connect(gain); gain.connect(proc);
+  // 输出接到静音节点，不让手机发出回声，又能让 ScriptProcessor 持续运作
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  proc.connect(mute); mute.connect(ctx.destination);
+
   try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
   running = true;
   $('go').textContent = '结束并整理'; $('go').className = 'stop';
-  $('status').textContent = '录音中';
+  window.statusTimer = setInterval(() => info(), 1000);
+  info();
 }
 
 function flush(rate) {
@@ -207,19 +239,24 @@ function flush(rate) {
   let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
   chunks = []; samples = 0;
   let sum = 0; for (let i = 0; i < all.length; i += 50) sum += all[i] * all[i];
-  if (sum / (all.length / 50) < 1e-6) return;
+  const rms = Math.sqrt(sum / (all.length / 50));
+  if (rms < SILENCE) { info('这段太安静，略过'); peak = 0; return; }
+  peak = 0;
+  sent++;
   queue.push(wavBase64(resample(all, rate, 16000), 16000));
   worker();
 }
 
 async function stop() {
   running = false;
+  clearInterval(window.statusTimer);
   if (proc) proc.disconnect();
   if (stream) stream.getTracks().forEach(t => t.stop());
   const rate = ctx ? ctx.sampleRate : 48000;
   if (samples > rate) flush(rate);
   if (ctx) ctx.close();
   if (wakeLock) wakeLock.release();
+  $('level').style.width = '0';
   $('go').disabled = true;
   $('status').textContent = '处理剩下的段落…';
   while (busy || queue.length) await new Promise(r => setTimeout(r, 500));
